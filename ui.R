@@ -5,6 +5,7 @@
 ui <- navbarPage(
   title = "FDA_COP",
   id = "main_tab",
+  selected = "Design",
   
   header = tags$head(
     tags$style(HTML("
@@ -101,7 +102,9 @@ ui <- navbarPage(
             )
           ),
           
-          tags$details(
+          checkboxInput("aml_enabled", "AML consolidation pathway", TRUE),
+          conditionalPanel("!input.aml_enabled",
+            tags$details(
             open = NA,
             tags$summary("Response"),
             br(),
@@ -113,8 +116,9 @@ ui <- navbarPage(
             ),
             
             uiOutput("response_controls")
+          )
           ),
-          
+
           # --------------------------------------------------------------------------
           # TRUTH | RANDOM CENSORING
           # --------------------------------------------------------------------------
@@ -211,11 +215,6 @@ ui <- navbarPage(
                 )
               )
             )
-          ),
-          
-          tags$details(
-            tags$summary("Covariates"),
-            p("Reserved for a later addition.")
           )
         )
       ),
@@ -233,6 +232,15 @@ ui <- navbarPage(
         
         uiOutput("truth_status"),
         uiOutput("hazard_controls"),
+        conditionalPanel("input.aml_enabled",
+          h3("Baseline covariates"),
+          helpText("Values are drawn independently at baseline and reused in every model that selects them."),
+          numericInput("aml_n_covariates", "Number of covariates", 0, min = 0, max = 20, step = 1),
+          uiOutput("aml_covariate_controls"),
+          h3("AML models"),
+          helpText("Select predictors to build the formula. Consolidation starts with the induction hazard and applies its own multipliers. Maintenance uses its displayed baseline hazard."),
+          uiOutput("aml_model_controls")
+        ),
         
         tags$details(
           tags$summary("Inspect truth object"),
@@ -265,7 +273,7 @@ ui <- navbarPage(
             numericInput(
               "n_arms",
               "Number of initial arms",
-              value = 3,
+              value = 2,
               min = 2,
               step = 1
             ),
@@ -282,7 +290,8 @@ ui <- navbarPage(
             uiOutput("timing_controls")
           ),
           
-          tags$details(
+          conditionalPanel("!input.aml_enabled",
+            tags$details(
             open = NA,
             tags$summary("Treatment continuation decisions"),
             br(),
@@ -290,6 +299,21 @@ ui <- navbarPage(
             tabsetPanel(
               tabPanel("Induction → consolidation", uiOutput("continuation1_controls")),
               tabPanel("Consolidation → maintenance", uiOutput("continuation2_controls"))
+            )
+          )
+          ),
+          conditionalPanel("input.aml_enabled",
+            tags$details(
+              open = NA,
+              tags$summary("AML phase timing and treatment stopping"),
+              helpText("Each cycle is 4 weeks. Phase times are weeks from randomization."),
+              numericInput("aml_induction_cycles", "Induction cycles", 1, min = 1, max = 2, step = 1),
+              numericInput("aml_consolidation_cycles", "Consolidation cycles", 2, min = 1, max = 4, step = 1),
+              numericInput("aml_maintenance_cycles", "Planned maintenance cycles", 36, min = 1, max = 36, step = 1),
+              helpText("The planned maintenance end is shown on the flowchart. The OS model keeps the maintenance hazard through follow-up."),
+              numericInput("aml_stop1_hr", "Post-stop hazard / induction hazard", 1, min = 0.001, step = 0.1),
+              numericInput("aml_stop2_hr", "Post-stop hazard / consolidation hazard", 1, min = 0.001, step = 0.1),
+              helpText("Patients who stop treatment continue OS follow-up. Branch probabilities are in Truth → AML models.")
             )
           ),
 
@@ -310,12 +334,18 @@ ui <- navbarPage(
               step = 1
             ),
             
-            numericInput(
+            conditionalPanel("!input.aml_enabled",
+              numericInput(
               "admin_cutoff",
               "Maximum follow-up from initial randomization",
               value = 5,
               min = 0.01,
               step = 0.1
+            )
+            ),
+            conditionalPanel("input.aml_enabled",
+              numericInput("aml_admin_cutoff", "Maximum follow-up (weeks from randomization)",
+                208, min = 1, step = 1)
             ),
             
             helpText(

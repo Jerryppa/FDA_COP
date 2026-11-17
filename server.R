@@ -62,6 +62,161 @@ server <- function(input, output, session) {
     stages = c("Induction", "Maintenance")
   ))
   
+  aml_enabled <- reactive(isTRUE(input$aml_enabled) && length(definitions()$stages) == 2L)
+  response_enabled <- reactive(!aml_enabled() && isTRUE(input$response_enabled))
+
+  covariate_ids <- reactive({
+    count <- input$aml_n_covariates %||% 0
+    req(length(count) == 1L, is.finite(count), count >= 0, count <= 20, count == floor(count))
+    if (count == 0) character() else paste0("x", seq_len(count))
+  })
+
+  output$aml_covariate_controls <- renderUI({
+    tagList(lapply(covariate_ids(), function(key) {
+      tagList(
+        tags$h5(key),
+        textInput(paste0("aml_label_", key), "Optional label", saved(paste0("aml_label_", key), "")),
+        selectInput(paste0("aml_dist_", key), "Distribution",
+          c("Normal" = "normal", "Bernoulli" = "binary"),
+          selected = saved(paste0("aml_dist_", key), "normal")),
+        conditionalPanel(sprintf("input.aml_dist_%s === 'normal'", key),
+          numericInput(paste0("aml_mean_", key), "Mean", saved(paste0("aml_mean_", key), 0)),
+          numericInput(paste0("aml_sd_", key), "SD", saved(paste0("aml_sd_", key), 1), min = 0.001)),
+        conditionalPanel(sprintf("input.aml_dist_%s === 'binary'", key),
+          numericInput(paste0("aml_cov_p_", key), "P(1)", saved(paste0("aml_cov_p_", key), 0.5),
+            min = 0, max = 1, step = 0.05))
+      )
+    }))
+  })
+
+  aml_choices <- function(model) {
+    keys <- covariate_ids()
+    labels <- vapply(keys, function(key) {
+      label <- trimws(input[[paste0("aml_label_", key)]] %||% "")
+      if (nzchar(label)) paste0(key, " (", label, ")") else key
+    }, character(1))
+    options <- c(Arm = "Arm", setNames(keys, labels))
+    if (model %in% c("maintenance", "consolidation_os", "maintenance_os")) {
+      options <- c(options, "HSCT pathway" = "HSCT")
+    }
+    options
+  }
+
+  aml_terms <- function(model) {
+    intersect(input[[paste0("aml_terms_", model)]] %||% character(), unname(aml_choices(model)))
+  }
+
+  aml_formula <- function(terms) {
+    paste("~", if (length(terms)) paste(terms, collapse = " + ") else "1")
+  }
+
+  aml_specs <- aml_model_specs()
+  for (row in seq_len(nrow(aml_specs))) local({
+    spec <- aml_specs[row, ]
+    key <- spec$id
+    output[[paste0("aml_formula_", key)]] <- renderText({
+      terms <- aml_terms(key)
+      if (spec$binary && !length(terms)) {
+        p <- input[[paste0("aml_p_", key)]] %||% 0.5
+        paste0("Fixed probability · ", aml_formula(terms), " · P(Yes) = ", format(p, nsmall = 2))
+      } else {
+        paste(if (spec$binary) "Bernoulli with logit link" else "Log hazard multiplier",
+          "·", aml_formula(terms))
+      }
+    })
+    output[[paste0("aml_parameters_", key)]] <- renderUI({
+      terms <- aml_terms(key)
+      n <- input$n_arms %||% 2
+      req(is.finite(n), n >= 2, n == floor(n))
+      if (!length(terms)) {
+        if (!spec$binary) return(NULL)
+        id <- paste0("aml_p_", key)
+        return(numericInput(id, "P(Yes)", saved(id, 0.5), min = 0, max = 1, step = 0.05))
+      }
+      coefficient <- function(term, label) {
+        id <- paste("aml_beta", key, term, sep = "_")
+        numericInput(id, label, saved(id, 0), step = 0.1)
+      }
+      tagList(
+        if (spec$binary) coefficient("intercept", "Intercept (log odds)"),
+        lapply(terms, function(term) {
+          if (term != "Arm") return(coefficient(term, term))
+          lapply(seq.int(2L, n), function(i) {
+            coefficient(paste0("arm", i), paste("Arm", i, "vs. Arm 1"))
+          })
+        })
+      )
+    })
+  })
+
+  output$aml_model_controls <- renderUI({
+    if (!aml_enabled()) return(helpText("Use two assignment stages for the AML pathway."))
+    tagList(lapply(seq_len(nrow(aml_specs)), function(row) {
+      spec <- aml_specs[row, ]
+      tagList(
+        tags$details(
+          tags$summary(spec$label, " · ", code(textOutput(paste0("aml_formula_", spec$id), inline = TRUE))),
+          if (spec$id == "hsct") helpText("Yes includes HSCT only or chemo followed by HSCT. No is chemo only."),
+          if (spec$id == "maintenance") helpText("Patients who enter maintenance receive their original treatment."),
+          uiOutput(paste0("aml_picker_", spec$id)),
+          uiOutput(paste0("aml_parameters_", spec$id))
+        )
+      )
+    }))
+  })
+
+  for (id in aml_specs$id) local({
+    key <- id
+    output[[paste0("aml_picker_", key)]] <- renderUI({
+      choices <- aml_choices(key)
+      id <- paste0("aml_terms_", key)
+      selectizeInput(id, "Predictors", choices,
+        selected = intersect(saved(id, character()), unname(choices)), multiple = TRUE)
+    })
+  })
+
+  aml_outputs <- c("aml_covariate_controls", "aml_model_controls",
+    paste0("aml_parameters_", aml_specs$id), paste0("aml_picker_", aml_specs$id))
+  for (id in aml_outputs) outputOptions(output, id, suspendWhenHidden = FALSE)
+
+  read_aml <- function(n_arms) {
+    keys <- covariate_ids()
+    defs <- setNames(lapply(keys, function(key) {
+      label <- trimws(input[[paste0("aml_label_", key)]] %||% "")
+      dist <- input[[paste0("aml_dist_", key)]]
+      if (is.null(dist)) stop("Waiting for baseline covariate settings.")
+      if (dist == "normal") {
+        list(label = label, distribution = dist,
+          mean = read_number(paste0("aml_mean_", key), paste(key, "mean"), lower = -Inf),
+          sd = read_number(paste0("aml_sd_", key), paste(key, "SD"), lower = 0.001))
+      } else {
+        list(label = label, distribution = dist,
+          p = read_number(paste0("aml_cov_p_", key), paste(key, "probability"), upper = 1))
+      }
+    }), keys)
+    models <- setNames(lapply(seq_len(nrow(aml_specs)), function(row) {
+      spec <- aml_specs[row, ]
+      key <- spec$id
+      terms <- aml_terms(key)
+      get_coefficient <- function(term) {
+        read_number(paste("aml_beta", key, term, sep = "_"),
+          paste(spec$label, term, "coefficient"), lower = -Inf)
+      }
+      coefficients <- setNames(lapply(terms, function(term) {
+        if (term != "Arm") return(get_coefficient(term))
+        c(0, vapply(paste0("arm", seq.int(2L, n_arms)), get_coefficient, numeric(1)))
+      }), terms)
+      list(
+        binary = spec$binary, formula = aml_formula(terms),
+        probability = if (spec$binary && !length(terms))
+          read_number(paste0("aml_p_", key), spec$label, upper = 1) else NULL,
+        intercept = if (spec$binary && length(terms)) get_coefficient("intercept") else 0,
+        coefficients = coefficients
+      )
+    }), aml_specs$id)
+    list(covariates = defs, models = models)
+  }
+
   observeEvent(input$apply_definitions, {
     result <- safe_state({
       drugs <- parse_names(input$drug_names)
@@ -114,6 +269,7 @@ server <- function(input, output, session) {
       character(1)
     )
     
+    if (aml_enabled()) first$id <- paste0("aml_weekly_", first$id)
     if (length(defs$stages) == 1L) {
       return(first)
     }
@@ -122,7 +278,7 @@ server <- function(input, output, session) {
       first = defs$drugs,
       current = defs$drugs,
       
-      response = if (isTRUE(input$response_enabled)) {
+      response = if (response_enabled()) {
         c(0L, 1L)
       } else {
         NA_integer_
@@ -132,6 +288,7 @@ server <- function(input, output, session) {
       KEEP.OUT.ATTRS = FALSE
     )
     
+    if (aml_enabled()) second <- second[second$first == second$current, , drop = FALSE]
     second$stage <- 2L
     
     second$id <- vapply(
@@ -154,6 +311,7 @@ server <- function(input, output, session) {
       character(1)
     )
     
+    if (aml_enabled()) second$id <- paste0("aml_weekly_", second$id)
     rbind(
       first,
       second[, names(first)]
@@ -176,7 +334,7 @@ server <- function(input, output, session) {
       )
     }
     
-    if (!isTRUE(input$response_enabled)) {
+    if (!response_enabled()) {
       return(
         helpText(
           "Response is omitted from the current truth model."
@@ -269,10 +427,10 @@ server <- function(input, output, session) {
             
             numericInput(
               row$id,
-              label,
-              value = saved(row$id, 0.1),
+              if (aml_enabled()) paste0(label, " per week") else label,
+              value = saved(row$id, if (aml_enabled()) round(0.1 / 52, 5) else 0.1),
               min = 0,
-              step = 0.01
+              step = if (aml_enabled()) 0.0001 else 0.01
             )
           })
         )
@@ -304,7 +462,7 @@ server <- function(input, output, session) {
       )
       
       use_response <- length(defs$stages) == 2L &&
-        isTRUE(input$response_enabled)
+        response_enabled()
       
       response <- NULL
       
@@ -472,9 +630,11 @@ server <- function(input, output, session) {
           i
         )
         
-        default_treatment <- defs$drugs[
-          if (i <= 2L) 1L else min(2L, length(defs$drugs))
-        ]
+        default_treatment <- if (aml_enabled()) {
+          defs$drugs[min(i, length(defs$drugs))]
+        } else {
+          defs$drugs[if (i <= 2L) 1L else min(2L, length(defs$drugs))]
+        }
         previous <- saved(drug_id, default_treatment)
         
         tagList(
@@ -483,7 +643,9 @@ server <- function(input, output, session) {
             paste("Arm", i, "label"),
             saved(
               name_id,
-              if (i <= 3L && length(defs$drugs) >= 2L) {
+              if (aml_enabled()) {
+                if (i <= length(defs$drugs)) default_treatment else paste("Arm", i)
+              } else if (i <= 3L && length(defs$drugs) >= 2L) {
                 c(
                   paste(defs$drugs[1], defs$drugs[1], sep = " + "),
                   paste(defs$drugs[1], defs$drugs[2], sep = " + "),
@@ -529,6 +691,7 @@ server <- function(input, output, session) {
       return(NULL)
     }
     
+    if (aml_enabled()) return(helpText("Maintenance follows the original randomized treatment."))
     count <- safe_state(
       read_arm_count()
     )
@@ -563,7 +726,7 @@ server <- function(input, output, session) {
           "Everyone reaching stage 2" = "all"
         )
         
-        if (isTRUE(input$response_enabled)) {
+        if (response_enabled()) {
           rules <- c(
             rules,
             "Based on response" = "response"
@@ -675,6 +838,9 @@ server <- function(input, output, session) {
       )
     }
     
+    if (aml_enabled()) {
+      return(helpText("AML transition times are calculated from the phase cycle counts below."))
+    }
     numericInput(
       "stage2_time",
       "Maintenance start / continuation decision time (t)",
@@ -775,7 +941,7 @@ server <- function(input, output, session) {
       
       # Common administrative follow-up cutoff
       admin_cutoff <- read_number(
-        "admin_cutoff",
+        if (aml_enabled()) "aml_admin_cutoff" else "admin_cutoff",
         "maximum follow-up"
       )
       
@@ -810,9 +976,16 @@ server <- function(input, output, session) {
       }
       
       has_stage2 <- length(defs$stages) == 2L
+      schedule <- if (aml_enabled()) aml_schedule(
+        read_number("aml_induction_cycles", "induction cycles", 1, 2),
+        read_number("aml_consolidation_cycles", "consolidation cycles", 1, 4),
+        read_number("aml_maintenance_cycles", "maintenance cycles", 1, 36)
+      ) else NULL
       transition_time <- NULL
-      
-      if (has_stage2) {
+
+      if (!is.null(schedule)) {
+        transition_time <- schedule$ends[["consolidation"]]
+      } else if (has_stage2) {
         transition_time <- read_number(
           "stage2_time",
           "stage-2 time"
@@ -829,7 +1002,16 @@ server <- function(input, output, session) {
         stop("Maximum follow-up must exceed the stage-2 start time.")
       }
       
-      continuation <- lapply(1:2, function(g) {
+      aml <- if (!is.null(schedule)) read_aml(n) else NULL
+      if (!is.null(aml)) aml$schedule <- schedule
+      continuation <- if (!is.null(aml)) {
+        list(
+          list(enabled = TRUE, time = schedule$ends[["induction"]],
+            stop_hr = read_number("aml_stop1_hr", "post-induction stop hazard multiplier", lower = 0.001)),
+          list(enabled = TRUE, time = transition_time,
+            stop_hr = read_number("aml_stop2_hr", "post-consolidation stop hazard multiplier", lower = 0.001))
+        )
+      } else lapply(1:2, function(g) {
         enabled <- has_stage2 && isTRUE(input[[paste0("gate", g, "_enabled")]])
         list(enabled = enabled,
              time = if (g == 1L && enabled) read_number("consolidation_time", "consolidation time", lower = 0.001) else transition_time,
@@ -863,7 +1045,10 @@ server <- function(input, output, session) {
         branches <- list()
         response_based <- FALSE
         
-        if (has_stage2) {
+        if (!is.null(aml)) {
+          branches <- list(list(name = "All eligible", action = "fixed",
+            treatments = treatment, allocation = 1))
+        } else if (has_stage2) {
           rule <- input[[
             paste0(prefix, "rule")
           ]]
@@ -874,7 +1059,7 @@ server <- function(input, output, session) {
             )
           }
           
-          response_based <- isTRUE(input$response_enabled) &&
+          response_based <- response_enabled() &&
             identical(rule, "response")
           
           if (response_based) {
@@ -915,6 +1100,7 @@ server <- function(input, output, session) {
         stages = defs$stages,
         transition_time = transition_time,
         continuation = continuation,
+        aml = aml,
         allocation = allocation,
         arms = arms,
         
@@ -1919,12 +2105,12 @@ server <- function(input, output, session) {
       truth_plot,
       
       xaxis = list(
-        title = "Time",
+        title = if (is.null(design$aml$schedule)) "Time" else "Weeks from randomization",
         range = c(0, cutoff)
       ),
       
       yaxis = list(
-        title = "True survival",
+        title = if (is.null(design$aml) || !length(design$aml$covariates)) "True survival" else "Model survival (averaged over covariates)",
         range = c(0, 1.02)
       )
     )
@@ -1933,7 +2119,7 @@ server <- function(input, output, session) {
       km_plot,
       
       xaxis = list(
-        title = "Time",
+        title = if (is.null(design$aml$schedule)) "Time" else "Weeks from randomization",
         range = c(0, cutoff)
       ),
       
