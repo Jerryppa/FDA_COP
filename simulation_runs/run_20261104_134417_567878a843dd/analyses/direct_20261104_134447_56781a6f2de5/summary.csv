@@ -1,0 +1,2 @@
+"comparison","repetitions","successful","failed","mean_events","mean_log_hr","empirical_sd","mean_se","rejection_rate","monte_carlo_se"
+"SoC + SoC vs Drug + Drug",100,100,0,129.79,0.109215784610646,0.169536626028439,0.176527487863413,0.09,0.0286181760425084
