@@ -306,11 +306,17 @@ ui <- navbarPage(
             tags$details(
               open = NA,
               tags$summary("AML phase timing and treatment stopping"),
-              helpText("Each cycle is 4 weeks. Phase times are weeks from randomization."),
+              helpText("Each cycle is 28 days (4 weeks). The selected counts set fixed phase lengths for patients who enter each phase. Trial weeks are counted from randomization."),
               numericInput("aml_induction_cycles", "Induction cycles", 1, min = 1, max = 2, step = 1),
               numericInput("aml_consolidation_cycles", "Consolidation cycles", 2, min = 1, max = 4, step = 1),
               numericInput("aml_maintenance_cycles", "Planned maintenance cycles", 36, min = 1, max = 36, step = 1),
-              helpText("The planned maintenance end is shown on the flowchart. The OS model keeps the maintenance hazard through follow-up."),
+              checkboxInput("aml_enable_post_maintenance_hr",
+                "Change OS hazard at the planned end of maintenance", FALSE),
+              conditionalPanel("input.aml_enable_post_maintenance_hr",
+                numericInput("aml_post_maintenance_hr", "Post-maintenance hazard / consolidation hazard",
+                  1, min = 0, step = 0.1),
+                helpText("After maintenance ends, multiply the consolidation hazard for the patient’s arm and pathway by this value.")
+              ),
               numericInput("aml_stop1_hr", "Post-stop hazard / induction hazard", 1, min = 0.001, step = 0.1),
               numericInput("aml_stop2_hr", "Post-stop hazard / consolidation hazard", 1, min = 0.001, step = 0.1),
               helpText("Patients who stop treatment continue OS follow-up. Branch probabilities are in Truth → AML models.")
@@ -476,6 +482,18 @@ ui <- navbarPage(
         
         tabsetPanel(
           id = "method_tab",
+
+          tabPanel(
+            "True HR benchmarks",
+            value = "true_hr",
+            br(),
+            helpText("Calculated from the Truth and Design saved with the generated datasets. Ratios use the comparison hazard divided by the reference hazard."),
+            h4("Stage-specific generating hazard ratios"),
+            tableOutput("true_hr_stage_table"),
+            h4("Overall treatment comparison"),
+            uiOutput("true_hr_overall_note"),
+            tableOutput("true_hr_overall_table")
+          ),
           
           tabPanel(
             "Direct arm comparison",
@@ -510,6 +528,8 @@ ui <- navbarPage(
             
             conditionalPanel(
               "input.direct_test === 'cox'",
+              uiOutput("direct_covariate_controls"),
+              verbatimTextOutput("direct_formula"),
               
               selectInput(
                 "direct_variance",
@@ -576,12 +596,44 @@ ui <- navbarPage(
           
           tabPanel(
             "Phase-specific regression",
-            
+            value = "timecox",
             br(),
-            
-            p("Reserved; not implemented yet.")
+            helpText("AML model: Surv(start, stop, event) ~ arm * maintenance(t) + selected baseline covariates. Only actual maintenance entrants have maintenance(t) = 1; HSCT is not adjusted for."),
+            uiOutput("timecox_comparison_controls"),
+            uiOutput("timecox_covariate_controls"),
+            verbatimTextOutput("timecox_formula"),
+            selectInput("timecox_ties", "Tied event times", c("Efron" = "efron", "Breslow" = "breslow")),
+            numericInput("timecox_alpha", "Significance level", 0.05, min = 0.001, max = 0.999),
+            selectInput("timecox_sided", "Test direction", c("Two-sided" = "two", "One-sided: HR < 1" = "less", "One-sided: HR > 1" = "greater")),
+            actionButton("run_timecox", "Run time-dependent Cox", class = "btn-primary"),
+            verbatimTextOutput("timecox_status"),
+            h4("Summary"),
+            tableOutput("timecox_summary")
           ),
           
+          tabPanel(
+            "COP tipping-point sensitivity",
+            value = "cop",
+            br(),
+            helpText("Two-stage design with two observed sequences: Drug → Drug versus SOC → SOC. Works with general two-stage data and AML-specific data. Exploratory adaptation of the paper's tipping-point contribution index; causal phase contributions are not identified by these data alone."),
+            uiOutput("cop_comparison_controls"),
+            uiOutput("cop_covariate_controls"),
+            verbatimTextOutput("cop_formula"),
+            numericInput("cop_lambda_max", "Maximum post-maintenance time multiplier", 3, min = 1.1, max = 20, step = 0.1),
+            numericInput("cop_grid", "Grid points (from 1 to maximum)", 41, min = 5, max = 201, step = 2),
+            helpText("For the reference sequence, T*(lambda) = X + lambda × Y, where X is observed time up to maintenance start and Y is time afterward, only for patients entering maintenance. Others retain their original time. Events shifted past administrative cutoff become censored; originally censored patients remain censored. Independent nonadministrative censoring is not fully modeled."),
+            actionButton("run_cop", "Run COP sensitivity", class = "btn-primary"),
+            verbatimTextOutput("cop_status"),
+            h4("Tipping-point summary across simulations"),
+            tableOutput("cop_summary"),
+            helpText("lambda_Cb: multiplier at which the time-dependent Cox maintenance-phase HR first reaches 1; lambda_Cc: multiplier at which the overall Cox HR first reaches 1. CC_B = (lambda_Cb - 1)/(lambda_Cc - 1); CC_A = 1 - CC_B. Indices are calculated per simulation replicate, then averaged over replicates with both tipping points. Missing means no crossing was found within the selected grid, or the baseline HR was not below 1."),
+            h4("Mean estimated HR versus multiplier"),
+            plotOutput("cop_plot", height = "340px"),
+            h4("Per-dataset tipping points and contribution indices"),
+            tableOutput("cop_tipping_details"),
+            helpText("Maintenance-phase HR uses the existing arm × maintenance(t) Cox model, not a randomized phase-specific contrast. Consequently CC_B is an exploratory descriptive index, may fall outside [0,1], and has no validated causal interpretation or confidence interval here. Random censoring is not fully accommodated in this sensitivity analysis.")
+          ),
+
           tabPanel(
             "IPW (Lokhnygina 2007), Stage I only",
             value = "lok07",

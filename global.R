@@ -124,7 +124,7 @@ dot_quote <- function(x) {
   paste0('"', x, '"')
 }
 
-# Fixed nominal schedule. The maintenance end is a treatment-plan label.
+# Fixed 28-day cycles, measured in weeks from randomization.
 aml_schedule <- function(induction, consolidation, maintenance) {
   cycles <- c(induction = induction, consolidation = consolidation, maintenance = maintenance)
   limits <- c(induction = 2, consolidation = 4, maintenance = 36)
@@ -185,8 +185,9 @@ design_to_dot <- function(design) {
         return(paste0(label, "\nTime ", start, if (!is.null(end)) paste0("–", end)))
       }
       n <- schedule$cycles[[phase]]
-      paste0(label, "\nWeeks ", start, "–", end, " · ",
-        n, if (n == 1) " cycle" else " cycles")
+      paste0(label, "\nDuration: ", end - start, " weeks (",
+        n, if (n == 1) " cycle)" else " cycles)",
+        "\nTrial weeks: ", start, "–", end)
     }
     initial_label <- paste0(arm$name, "\n", design$stages[1], ": ", arm$treatment)
     if (!is.null(design$aml)) {
@@ -209,7 +210,7 @@ design_to_dot <- function(design) {
       t1 <- design$continuation[[1L]]$time
       t2 <- design$transition_time
       cons_title <- phase_label("Consolidation", t1, t2, "consolidation")
-      cons_title <- sub("\n", "<BR/>", cons_title, fixed = TRUE)
+      cons_title <- gsub("\n", "<BR/>", cons_title, fixed = TRUE)
       p_hsct <- models$hsct$probability
       chemo_label <- if (is.null(p_hsct)) "No HSCT" else paste("No HSCT", pct(1 - p_hsct))
       hsct_label <- paste("HSCT", model_label("hsct"))
@@ -614,8 +615,11 @@ analyze_direct <- function(data, reference, comparison, settings) {
           stop("Use Efron or Breslow ties with robust variance.")
         }
         
+        adjustment <- settings$covariates %||% character()
+        formula <- stats::reformulate(c("x", adjustment),
+          response = "survival::Surv(time, event)")
         fit <- survival::coxph(
-          survival::Surv(time, event) ~ x,
+          formula,
           data = d,
           ties = settings$ties,
           robust = settings$variance == "robust"
@@ -751,6 +755,7 @@ summarize_direct <- function(results, comparisons) {
         failed = sum(!valid),
         mean_events = average(d$events),
         mean_log_hr = average(d$estimate[valid]),
+        mean_hr = average(d$hr[valid]),
         empirical_sd = if (completed > 1L) {
           sd(d$estimate[valid])
         } else {
@@ -768,6 +773,136 @@ summarize_direct <- function(results, comparisons) {
       )
     })
   )
+}
+
+
+# Exploratory two-arm RPSFT-style post-transition time scaling.
+# It is deliberately NOT labeled as an identified phase contribution.
+analyze_cop_grid <- function(data, design, reference, comparison, lambdas,
+                             covariates = character()) {
+  d <- data[data$arm %in% c(reference, comparison), , drop = FALSE]
+  if (!all(c(reference, comparison) %in% d$arm)) stop("Both sequences must be observed.")
+  if (!all(covariates %in% names(d))) stop("Missing adjustment covariate.")
+  tau <- design$transition_time
+  cutoff <- design$administrative_censoring$cutoff
+  if (!is.finite(tau) || tau <= 0 || !is.finite(cutoff) || cutoff <= tau)
+    stop("A finite maintenance transition and later administrative cutoff are required.")
+  d$x <- as.integer(d$arm == comparison)
+  reached <- d$arm == reference & !is.na(d$reached_stage2) & d$reached_stage2 & d$time > tau
+  reached[is.na(reached)] <- FALSE
+  if (!any(reached)) stop("No reference-arm patients entered maintenance.")
+  do.call(rbind, lapply(lambdas, function(lambda) {
+    shifted <- d
+    # Keep original censor observations; transform only observed event times.
+    eligible <- reached & d$event == 1L
+    shifted$time[eligible] <- tau + lambda * (d$time[eligible] - tau)
+    beyond <- eligible & shifted$time > cutoff
+    shifted$time[beyond] <- cutoff
+    shifted$event[beyond] <- 0L
+    overall <- tryCatch({
+      fit <- survival::coxph(stats::reformulate(c("x", covariates),
+        response = "survival::Surv(time, event)"), data = shifted, ties = "efron")
+      beta <- unname(stats::coef(fit)["x"])
+      se <- sqrt(unname(stats::vcov(fit)["x", "x"]))
+      if (!is.finite(beta) || !is.finite(se) || se <= 0) stop("Non-estimable Cox model")
+      list(ok = TRUE, beta = beta, se = se, message = "")
+    }, error = function(e) list(ok = FALSE, beta = NA_real_, se = NA_real_,
+      message = conditionMessage(e)))
+    # Arm contrast within maintenance from the existing time-dependent Cox model.
+    phase <- analyze_aml_timecox(shifted, design, reference, comparison,
+      list(covariates = covariates, ties = "efron", sided = "two"))
+    maintenance <- phase[phase$phase == "During maintenance", , drop = FALSE]
+    data.frame(lambda = lambda, ok = overall$ok, log_hr = overall$beta,
+      hr = exp(overall$beta), se = overall$se, events = sum(shifted$event),
+      message = overall$message, maintenance_ok = maintenance$ok,
+      maintenance_log_hr = maintenance$estimate,
+      maintenance_hr = maintenance$hr,
+      maintenance_message = maintenance$message)
+  }))
+}
+
+# Linear interpolation of the first crossing of log(HR) = 0 on the lambda grid.
+# If the observed log-HR is already nonnegative, a neutralization tipping
+# multiplier greater than 1 is not defined for this replicate.
+cop_tipping_lambda <- function(lambda, log_hr) {
+  valid <- which(is.finite(lambda) & is.finite(log_hr))
+  if (!length(valid)) return(NA_real_)
+  lambda <- lambda[valid]
+  log_hr <- log_hr[valid]
+  ord <- order(lambda)
+  lambda <- lambda[ord]
+  log_hr <- log_hr[ord]
+  if (lambda[1L] != 1 || log_hr[1L] >= 0) return(NA_real_)
+  crossing <- which(log_hr[-1L] >= 0 & log_hr[-length(log_hr)] < 0)
+  if (!length(crossing)) return(NA_real_)
+  i <- crossing[1L]
+  lambda[i] + (lambda[i + 1L] - lambda[i]) *
+    (-log_hr[i]) / (log_hr[i + 1L] - log_hr[i])
+}
+
+# Time-dependent arm-by-stage-2-entry Cox model for two-stage designs.
+# Patients who never enter stage 2 retain M(t)=0 after the transition.
+analyze_aml_timecox <- function(data, design, reference, comparison, settings) {
+  d <- data[data$arm %in% c(reference, comparison), , drop = FALSE]
+  failure <- function(message) data.frame(ok = FALSE, events = sum(d$event),
+    phase = c("Outside maintenance", "During maintenance"),
+    estimate = NA_real_, se = NA_real_, hr = NA_real_, p = NA_real_,
+    message = message, stringsAsFactors = FALSE)
+  if (length(design$stages) != 2L) return(failure("Requires a two-stage design."))
+  if (!all(c(reference, comparison) %in% d$arm)) return(failure("Missing arm."))
+  if (!sum(d$event)) return(failure("No events."))
+  boundary <- design$transition_time
+  if (!is.finite(boundary) || boundary <= 0) return(failure("Invalid maintenance transition."))
+  d$x <- as.integer(d$arm == comparison)
+  d$id_timecox <- seq_len(nrow(d))
+  d$maintained <- as.integer(!is.na(d$reached_stage2) & d$reached_stage2)
+  d$maintained[is.na(d$maintained)] <- 0L
+  # Counting-process records: events exactly at transition belong to pre-maintenance.
+  before <- d
+  before$tstart <- 0
+  before$tstop <- pmin(d$time, boundary)
+  before$m <- 0L
+  before$event <- as.integer(d$event == 1L & d$time <= boundary)
+  after <- d[d$time > boundary, , drop = FALSE]
+  after$tstart <- boundary
+  after$tstop <- after$time
+  after$m <- after$maintained
+  after$event <- as.integer(after$event)
+  long <- rbind(before[before$tstop > before$tstart, , drop = FALSE], after)
+  if (!nrow(long)) return(failure("No positive-length follow-up."))
+  covariates <- settings$covariates %||% character()
+  if (!all(covariates %in% names(long))) return(failure("Missing adjustment covariate."))
+  f <- stats::reformulate(c("x", "m", "x:m", covariates),
+    response = "survival::Surv(tstart, tstop, event)")
+  warnings <- character()
+  tryCatch(withCallingHandlers({
+    fit <- survival::coxph(f, data = long, ties = settings$ties)
+    coefficients <- stats::coef(fit)
+    covariance <- stats::vcov(fit)
+    if (!all(c("x", "x:m") %in% names(coefficients))) stop("Non-estimable treatment interaction.")
+    # Return both treatment HRs, each on its proper log-HR scale.
+    b0 <- unname(coefficients["x"])
+    b1 <- unname(coefficients["x"] + coefficients["x:m"])
+    s0 <- sqrt(covariance["x", "x"])
+    s1 <- sqrt(covariance["x", "x"] + covariance["x:m", "x:m"] +
+      2 * covariance["x", "x:m"])
+    if (any(!is.finite(c(b0, b1, s0, s1))) || any(c(s0, s1) <= 0)) stop("Invalid coefficient or SE.")
+    pvalue <- function(b, s) switch(settings$sided,
+      two = 2 * stats::pnorm(-abs(b / s)),
+      less = stats::pnorm(b / s),
+      greater = stats::pnorm(b / s, lower.tail = FALSE))
+    data.frame(ok = TRUE, events = sum(d$event),
+      phase = c("Outside maintenance", "During maintenance"),
+      estimate = c(b0, b1), se = c(s0, s1), hr = exp(c(b0, b1)),
+      p = c(pvalue(b0, s0), pvalue(b1, s1)), message = "")
+  }, warning = function(w) {
+    warnings <<- c(warnings, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }), error = function(e) {
+    failure(conditionMessage(e))
+  }) -> result
+  if (length(warnings)) return(failure(paste(unique(warnings), collapse = "; ")))
+  result
 }
 
 
@@ -1257,10 +1392,15 @@ aml_rates <- function(truth, design, arm, covariates, hsct) {
   treatments <- vapply(design$arms, function(a) a$treatment, character(1))
   first <- vapply(treatments, function(d) lookup_hazard(truth, 1L, d), numeric(1))
   second <- vapply(treatments, function(d) lookup_hazard(truth, 2L, d, d), numeric(1))
+  consolidation <- first[arm] * aml_predict(models$consolidation_os, arm, covariates, hsct)
+  maintenance <- second[arm] * aml_predict(models$maintenance_os, arm, covariates, hsct)
+  post_maintenance_hr <- design$aml$post_maintenance_hr
   list(
     induction = first[arm] * aml_predict(models$induction_os, arm, covariates),
-    consolidation = first[arm] * aml_predict(models$consolidation_os, arm, covariates, hsct),
-    maintenance = second[arm] * aml_predict(models$maintenance_os, arm, covariates, hsct)
+    consolidation = consolidation,
+    maintenance = maintenance,
+    post_maintenance = if (is.null(post_maintenance_hr)) maintenance else
+      consolidation * post_maintenance_hr
   )
 }
 
@@ -1273,6 +1413,7 @@ generate_aml_trial <- function(truth, design) {
   treatment <- vapply(design$arms, function(a) a$treatment, character(1))[arm]
   t1 <- design$continuation[[1L]]$time
   t2 <- design$transition_time
+  t3 <- if (is.null(aml$post_maintenance_hr)) Inf else aml$schedule$ends[["maintenance"]] %||% Inf
   cutoff <- design$administrative_censoring$cutoff
   random_censor <- draw_censoring(n, truth$censoring)
   censor_time <- pmin(random_censor, cutoff)
@@ -1314,6 +1455,8 @@ generate_aml_trial <- function(truth, design) {
     rates$consolidation[stopped] * design$continuation[[2L]]$stop_hr)
   reached <- !is.na(maintenance) & maintenance == 1L
   death[reached] <- t2 + exponential_time(rates$maintenance[reached])
+  completed <- if (is.finite(t3)) which(reached & death > t3) else integer()
+  death[completed] <- t3 + exponential_time(rates$post_maintenance[completed])
 
   event <- as.integer(death <= censor_time)
   data <- data.frame(
@@ -1358,6 +1501,7 @@ aml_arm_survival <- function(time, truth, design, arm_index) {
   arm <- rep(arm_index, n)
   t1 <- design$continuation[[1L]]$time
   t2 <- design$transition_time
+  t3 <- if (is.null(aml$post_maintenance_hr)) Inf else aml$schedule$ends[["maintenance"]] %||% Inf
   stop_hr1 <- design$continuation[[1L]]$stop_hr
   stop_hr2 <- design$continuation[[2L]]$stop_hr
   p_con <- aml_predict(models$remission, arm, covariates) *
@@ -1372,7 +1516,9 @@ aml_arm_survival <- function(time, truth, design, arm_index) {
     surv <- exp(-rates$consolidation * (min(t, t2) - t1))
     if (t > t2) {
       delta <- t - t2
-      surv <- surv * (p_maint * exp(-rates$maintenance * delta) +
+      maintenance_survival <- exp(-rates$maintenance * (min(t, t3) - t2) -
+        rates$post_maintenance * max(0, t - t3))
+      surv <- surv * (p_maint * maintenance_survival +
         (1 - p_maint) * exp(-rates$consolidation * stop_hr2 * delta))
     }
     surv

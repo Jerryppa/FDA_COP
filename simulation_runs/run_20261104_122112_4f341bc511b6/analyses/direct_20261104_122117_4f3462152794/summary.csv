@@ -1,0 +1,2 @@
+"comparison","repetitions","successful","failed","mean_events","mean_log_hr","empirical_sd","mean_se","rejection_rate","monte_carlo_se"
+"Arm 2 vs Arm 1",50,50,0,129.48,0.015311407908437,0.178445732265225,0.176774010928318,0.04,0.027712812921102
