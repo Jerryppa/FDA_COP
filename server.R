@@ -68,25 +68,33 @@ server <- function(input, output, session) {
   aml_enabled <- reactive(isTRUE(input$aml_enabled) && length(definitions()$stages) == 2L)
   response_enabled <- reactive(!aml_enabled() && isTRUE(input$response_enabled))
 
+  aml_default_covariates <- list(
+    age_ge_60 = list(label = "Age 60 or older", p = 109 / 271),
+    ecog_ps_2 = list(label = "ECOG performance status 2", p = 36 / 270)
+  )
+
   covariate_ids <- reactive({
     count <- input$aml_n_covariates %||% 0
     req(length(count) == 1L, is.finite(count), count >= 0, count <= 20, count == floor(count))
-    if (count == 0) character() else paste0("x", seq_len(count))
+    keys <- names(aml_default_covariates)
+    if (count <= length(keys)) return(head(keys, count))
+    c(keys, paste0("x", seq.int(length(keys) + 1L, count)))
   })
 
   output$aml_covariate_controls <- renderUI({
     tagList(lapply(covariate_ids(), function(key) {
+      preset <- aml_default_covariates[[key]]
       tagList(
         tags$h5(key),
-        textInput(paste0("aml_label_", key), "Optional label", saved(paste0("aml_label_", key), "")),
+        textInput(paste0("aml_label_", key), "Optional label", saved(paste0("aml_label_", key), preset$label %||% "")),
         selectInput(paste0("aml_dist_", key), "Distribution",
           c("Normal" = "normal", "Bernoulli" = "binary"),
-          selected = saved(paste0("aml_dist_", key), "normal")),
+          selected = saved(paste0("aml_dist_", key), if (is.null(preset)) "normal" else "binary")),
         conditionalPanel(sprintf("input.aml_dist_%s === 'normal'", key),
           numericInput(paste0("aml_mean_", key), "Mean", saved(paste0("aml_mean_", key), 0)),
           numericInput(paste0("aml_sd_", key), "SD", saved(paste0("aml_sd_", key), 1), min = 0.001)),
         conditionalPanel(sprintf("input.aml_dist_%s === 'binary'", key),
-          numericInput(paste0("aml_cov_p_", key), "P(1)", saved(paste0("aml_cov_p_", key), 0.5),
+          numericInput(paste0("aml_cov_p_", key), "P(1)", saved(paste0("aml_cov_p_", key), preset$p %||% 0.5),
             min = 0, max = 1, step = 0.05))
       )
     }))
@@ -105,8 +113,29 @@ server <- function(input, output, session) {
     options
   }
 
+  aml_default_terms <- function() {
+    intersect(names(aml_default_covariates), covariate_ids())
+  }
+
   aml_terms <- function(model) {
-    intersect(input[[paste0("aml_terms_", model)]] %||% character(), unname(aml_choices(model)))
+    id <- paste0("aml_terms_", model)
+    selected <- input[[id]]
+    if (!id %in% names(input)) selected <- aml_default_terms()
+    intersect(selected, unname(aml_choices(model)))
+  }
+
+  initial_treatment_default <- function(i, drugs) {
+    if (aml_enabled()) drugs[min(i, length(drugs))] else
+      drugs[if (i <= 2L) 1L else min(2L, length(drugs))]
+  }
+
+  aml_reference_arm <- function(n) {
+    drugs <- definitions()$drugs
+    treatments <- vapply(seq_len(n), function(i) {
+      input[[paste0("arm_drug_", i)]] %||% initial_treatment_default(i, drugs)
+    }, character(1))
+    indices <- soc_indices(treatments)
+    if (length(indices)) indices[1L] else 1L
   }
 
   aml_formula <- function(terms) {
@@ -114,42 +143,38 @@ server <- function(input, output, session) {
   }
 
   aml_specs <- aml_model_specs()
-  # Rounded pooled starting values. Decisions are conditional on reaching each gate.
-  aml_default_probability <- c(remission = 0.70, consolidation = 0.95,
-    hsct = 0.54, maintenance = 0.60)
+  aml_probability_source <- c(
+    remission = "176 / 268 treated patients achieved CR/CRi by independent review.",
+    consolidation = "164 / 176 independent-review responders started consolidation.",
+    hsct = "89 / 175 consolidation entrants received allo-HCT during consolidation.",
+    maintenance = "92 / 175 consolidation entrants started maintenance. This is a proxy for the probability among patients alive at the simulated maintenance gate."
+  )
   for (row in seq_len(nrow(aml_specs))) local({
     spec <- aml_specs[row, ]
     key <- spec$id
     output[[paste0("aml_formula_", key)]] <- renderText({
       terms <- aml_terms(key)
-      if (spec$binary && !length(terms)) {
-        p <- input[[paste0("aml_p_", key)]] %||% 0.5
-        paste0("Fixed probability · ", aml_formula(terms), " · P(Yes) = ", format(p, nsmall = 2))
-      } else {
-        paste(if (spec$binary) "Bernoulli with logit link" else "Log hazard multiplier",
-          "·", aml_formula(terms))
+      if (spec$binary) {
+        p <- input[[paste0("aml_p_", key)]] %||% aml_soc_probability[[key]]
+        return(paste(if (length(terms)) "Logistic" else "Fixed probability",
+          "·", aml_formula(terms), "· Baseline", paste0(signif(100 * p, 4), "%")))
       }
+      paste("Log hazard multiplier ·", aml_formula(terms))
     })
     output[[paste0("aml_parameters_", key)]] <- renderUI({
       terms <- aml_terms(key)
       n <- input$n_arms %||% 2
       req(is.finite(n), n >= 2, n == floor(n))
-      if (!length(terms)) {
-        if (!spec$binary) return(NULL)
-        id <- paste0("aml_p_", key)
-        return(numericInput(id, "P(Yes)", saved(id, aml_default_probability[[key]]),
-          min = 0, max = 1, step = 0.01))
-      }
+      ref <- if ("Arm" %in% terms) aml_reference_arm(n) else NULL
       coefficient <- function(term, label) {
         id <- paste("aml_beta", key, term, sep = "_")
         numericInput(id, label, saved(id, 0), step = 0.1)
       }
       tagList(
-        if (spec$binary) coefficient("intercept", "Intercept (log odds)"),
         lapply(terms, function(term) {
           if (term != "Arm") return(coefficient(term, term))
-          lapply(seq.int(2L, n), function(i) {
-            coefficient(paste0("arm", i), paste("Arm", i, "vs. Arm 1"))
+          lapply(setdiff(seq_len(n), ref), function(i) {
+            coefficient(paste0("arm", i, "_ref", ref), paste("Arm", i, "vs. arm", ref))
           })
         })
       )
@@ -165,6 +190,14 @@ server <- function(input, output, session) {
           tags$summary(spec$label, " · ", code(textOutput(paste0("aml_formula_", spec$id), inline = TRUE))),
           if (spec$id == "hsct") helpText("Yes includes HSCT only or chemo followed by HSCT. No is chemo only."),
           if (spec$id == "maintenance") helpText("Patients who enter maintenance receive their original treatment."),
+          if (spec$binary) {
+            id <- paste0("aml_p_", spec$id)
+            tagList(
+              numericInput(id, "Baseline P(Yes)", saved(id, aml_soc_probability[[spec$id]]),
+                min = 0, max = 1, step = 0.01),
+              helpText(aml_probability_source[[spec$id]])
+            )
+          },
           uiOutput(paste0("aml_picker_", spec$id)),
           uiOutput(paste0("aml_parameters_", spec$id))
         )
@@ -178,7 +211,7 @@ server <- function(input, output, session) {
       choices <- aml_choices(key)
       id <- paste0("aml_terms_", key)
       selectizeInput(id, "Predictors", choices,
-        selected = intersect(saved(id, character()), unname(choices)), multiple = TRUE)
+        selected = isolate(aml_terms(key)), multiple = TRUE)
     })
   })
 
@@ -201,23 +234,27 @@ server <- function(input, output, session) {
           p = read_number(paste0("aml_cov_p_", key), paste(key, "probability"), upper = 1))
       }
     }), keys)
+    ref <- aml_reference_arm(n_arms)
     models <- setNames(lapply(seq_len(nrow(aml_specs)), function(row) {
       spec <- aml_specs[row, ]
       key <- spec$id
       terms <- aml_terms(key)
       get_coefficient <- function(term) {
         read_number(paste("aml_beta", key, term, sep = "_"),
-          paste(spec$label, term, "coefficient"), lower = -Inf)
+          paste(spec$label, term, "coefficient"), lower = -Inf, default = 0)
       }
       coefficients <- setNames(lapply(terms, function(term) {
         if (term != "Arm") return(get_coefficient(term))
-        c(0, vapply(paste0("arm", seq.int(2L, n_arms)), get_coefficient, numeric(1)))
+        vapply(seq_len(n_arms), function(i) {
+          if (i == ref) 0 else get_coefficient(paste0("arm", i, "_ref", ref))
+        }, numeric(1))
       }), terms)
+      p <- if (spec$binary) read_number(paste0("aml_p_", key),
+        spec$label, upper = 1, default = aml_soc_probability[[key]]) else NULL
       list(
         binary = spec$binary, formula = aml_formula(terms),
-        probability = if (spec$binary && !length(terms))
-          read_number(paste0("aml_p_", key), spec$label, upper = 1) else NULL,
-        intercept = if (spec$binary && length(terms)) get_coefficient("intercept") else 0,
+        probability = if (!length(terms)) p else NULL,
+        intercept = if (spec$binary && length(terms)) qlogis(p) else 0,
         coefficients = coefficients
       )
     }), aml_specs$id)
@@ -380,13 +417,14 @@ server <- function(input, output, session) {
   # Stage 2: initial treatment x current treatment x response.
   # ==========================================================================
   
+  soc_hazard <- aml_soc_hazard()
   default_os_hazard <- function(row) {
     if (!aml_enabled()) return(0.1)
     active <- tolower(row$first) %in% c("drug", "quizartinib")
     if (row$stage == 1L) {
-      if (active) 0.008 else 0.010
+      soc_hazard[["induction"]] * if (active) 0.80 else 1
     } else {
-      if (active) 0.0015 else 0.0020
+      soc_hazard[["maintenance"]] * if (active) 0.75 else 1
     }
   }
 
@@ -642,11 +680,7 @@ server <- function(input, output, session) {
           i
         )
         
-        default_treatment <- if (aml_enabled()) {
-          defs$drugs[min(i, length(defs$drugs))]
-        } else {
-          defs$drugs[if (i <= 2L) 1L else min(2L, length(defs$drugs))]
-        }
+        default_treatment <- initial_treatment_default(i, defs$drugs)
         previous <- saved(drug_id, default_treatment)
         
         tagList(
@@ -1486,8 +1520,35 @@ server <- function(input, output, session) {
   output$true_hr_stage_table <- renderTable({
     run <- dataset_run()
     if (is.null(run)) return(NULL)
-    rows <- run$bundle$truth$survival
-    stage_names <- run$bundle$design$stages
+    truth <- run$bundle$truth
+    design <- run$bundle$design
+    ratio <- function(ref, cmp) {
+      if (ref == 0 && cmp == 0) NA_real_ else cmp / ref
+    }
+    row <- function(stage, ref_label, cmp_label, ref_h, cmp_h) {
+      data.frame(Stage = stage, Reference = ref_label, Comparison = cmp_label,
+        `Reference hazard` = signif(ref_h, 5), `Comparison hazard` = signif(cmp_h, 5),
+        `True HR` = signif(ratio(ref_h, cmp_h), 5), check.names = FALSE)
+    }
+    if (!is.null(design$aml)) {
+      arms <- design$arms
+      ref <- soc_arm_index(arms)
+      arm_labels <- vapply(arms, `[[`, character(1), "name")
+      covariates <- lapply(design$aml$covariates, function(x) 0)
+      rates <- aml_rates(truth, design, seq_along(arms), covariates, 0L)
+      phases <- c(induction = "Induction", consolidation = "Consolidation",
+        maintenance = "Maintenance")
+      if (!is.null(design$aml$post_maintenance_hr)) {
+        phases <- c(phases, post_maintenance = "After planned maintenance")
+      }
+      return(do.call(rbind, lapply(names(phases), function(phase) {
+        do.call(rbind, lapply(setdiff(seq_along(arms), ref), function(i) {
+          row(phases[[phase]], arm_labels[ref], arm_labels[i], rates[[phase]][ref], rates[[phase]][i])
+        }))
+      })))
+    }
+    rows <- truth$survival
+    stage_names <- design$stages
     if (is.null(stage_names)) stage_names <- c("Stage 1", "Stage 2")
     labels <- ifelse(rows$stage == 1L, rows$first,
       paste(rows$first, "→", rows$current))
@@ -1497,7 +1558,12 @@ server <- function(input, output, session) {
     for (stage in sort(unique(rows$stage))) {
       part <- which(rows$stage == stage)
       if (length(part) < 2L) next
-      pairs <- utils::combn(part, 2L)
+      soc <- intersect(part, intersect(soc_indices(rows$first), soc_indices(rows$current)))
+      pairs <- if (length(soc)) {
+        candidates <- setdiff(part, soc)
+        if (!length(candidates)) next
+        t(as.matrix(expand.grid(soc, candidates)))
+      } else utils::combn(part, 2L)
       for (k in seq_len(ncol(pairs))) {
         reference <- pairs[1L, k]
         comparison <- pairs[2L, k]
@@ -1506,16 +1572,9 @@ server <- function(input, output, session) {
             !(is.na(rows$response[reference]) && is.na(rows$response[comparison]))) next
         ref_h <- rows$hazard[reference]
         cmp_h <- rows$hazard[comparison]
-        ratio <- if (ref_h == 0) {
-          if (cmp_h == 0) NA_real_ else Inf
-        } else cmp_h / ref_h
-        result[[length(result) + 1L]] <- data.frame(
-          Stage = if (stage <= length(stage_names)) stage_names[stage] else paste("Stage", stage),
-          Reference = labels[reference], Comparison = labels[comparison],
-          `Reference hazard` = signif(ref_h, 5),
-          `Comparison hazard` = signif(cmp_h, 5),
-          `True HR` = signif(ratio, 5), check.names = FALSE
-        )
+        stage_label <- if (stage <= length(stage_names)) stage_names[stage] else paste("Stage", stage)
+        result[[length(result) + 1L]] <- row(stage_label, labels[reference],
+          labels[comparison], ref_h, cmp_h)
       }
     }
     if (!length(result)) return(NULL)
@@ -1545,17 +1604,17 @@ server <- function(input, output, session) {
            log(pmax(before, .Machine$double.xmin))) /
         (times + eps - pmax(times - eps, 0))
     })
-    result <- list()
-    for (i in 2:length(design$arms)) {
-      hr <- arm_surv[[i]] / arm_surv[[1L]]
-      hr[!is.finite(hr)] <- NA_real_
-      result[[i - 1L]] <- data.frame(
+    ref <- soc_arm_index(design$arms)
+    result <- lapply(setdiff(seq_along(design$arms), ref), function(i) {
+      hr <- arm_surv[[i]] / arm_surv[[ref]]
+      hr[is.nan(hr)] <- NA_real_
+      data.frame(
         `Time` = signif(times, 4),
-        `Reference` = design$arms[[1L]]$name,
+        `Reference` = design$arms[[ref]]$name,
         `Comparison` = design$arms[[i]]$name,
         `True marginal HR(t)` = signif(hr, 4), check.names = FALSE
       )
-    }
+    })
     do.call(rbind, result)
   }, striped = TRUE, bordered = TRUE, spacing = "s", rownames = FALSE)
   
@@ -1598,16 +1657,17 @@ server <- function(input, output, session) {
       )
     )
     
+    ref_default <- soc_arm_index(arms)
+    comparisons <- ids[-ref_default]
     tagList(
       lapply(seq_len(comparison_count()), function(j) {
         ref_id <- paste0("cmp_ref_", j)
         cmp_id <- paste0("cmp_arm_", j)
         
-        ref <- saved(ref_id, ids[1])
-        cmp <- saved(cmp_id, ids[min(j + 1L, length(ids))])
-        
-        if (!ref %in% ids) ref <- ids[1]
-        if (!cmp %in% ids) cmp <- ids[2]
+        ref <- saved(ref_id, ids[ref_default])
+        if (!ref %in% ids) ref <- ids[ref_default]
+        cmp <- saved(cmp_id, comparisons[min(j, length(comparisons))])
+        if (!cmp %in% ids || cmp == ref) cmp <- setdiff(ids, ref)[1L]
         
         tagList(
           h5(paste("Comparison", j)),
@@ -1671,10 +1731,11 @@ server <- function(input, output, session) {
     if (is.null(run)) return(helpText("Generate or load datasets first."))
     arms <- run$bundle$design$arms
     choices <- setNames(as.character(seq_along(arms)), vapply(arms, `[[`, character(1), "name"))
+    ref <- soc_arm_index(arms)
     tagList(
-      selectInput("timecox_reference", "Reference arm", choices, selected = "1"),
+      selectInput("timecox_reference", "Reference arm", choices, selected = as.character(ref)),
       selectInput("timecox_comparison", "Comparison arm", choices,
-        selected = as.character(min(2L, length(arms))))
+        selected = as.character(setdiff(seq_along(arms), ref)[1L]))
     )
   })
   
@@ -2021,11 +2082,13 @@ server <- function(input, output, session) {
     if (is.null(run)) return(helpText("Generate or load AML datasets first."))
     arms <- run$bundle$design$arms
     choices <- setNames(as.character(seq_along(arms)), vapply(arms, `[[`, character(1), "name"))
+    soc <- soc_indices(vapply(arms, `[[`, character(1), "treatment"))
+    ref <- if (length(soc)) soc[1L] else 2L
     tagList(
       selectInput("cop_reference", "Sequence to scale (usually SOC → SOC)", choices,
-        selected = as.character(min(2L, length(arms)))),
+        selected = as.character(ref)),
       selectInput("cop_comparison", "Unchanged comparison (usually Drug → Drug)", choices,
-        selected = "1")
+        selected = as.character(setdiff(seq_along(arms), ref)[1L]))
     )
   })
   output$cop_covariate_controls <- renderUI({

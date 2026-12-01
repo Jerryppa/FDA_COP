@@ -124,6 +124,34 @@ dot_quote <- function(x) {
   paste0('"', x, '"')
 }
 
+soc_indices <- function(treatments) {
+  which(tolower(gsub("[^[:alnum:]]", "", treatments)) %in%
+    c("soc", "standardofcare", "placebo", "control"))
+}
+
+soc_arm_index <- function(arms) {
+  indices <- soc_indices(vapply(arms, `[[`, character(1), "treatment"))
+  if (length(indices)) indices[1L] else 1L
+}
+
+# Figure 1, Levis et al., Blood Advances (2026), doi:10.1182/bloodadvances.2025017738.
+aml_soc_probability <- c(remission = 176 / 268, consolidation = 164 / 176,
+  hsct = 89 / 175, maintenance = 92 / 175)
+
+# Translate the placebo maintenance-entrant survival drop from year 2 to year 3
+# to a weekly hazard. Fit a common induction/consolidation hazard to 12-month ITT OS
+# under the default eight-week transition, gate probabilities and stopping hazards.
+aml_soc_hazard <- function() {
+  maintenance <- -log(0.711 / 0.781) / 52
+  transition <- aml_schedule(1, 1, 36)$ends[["consolidation"]]
+  enter <- prod(aml_soc_probability[c("remission", "consolidation", "maintenance")])
+  induction <- uniroot(function(rate) {
+    (1 - enter) * exp(-rate * 52) +
+      enter * exp(-rate * transition - maintenance * (52 - transition)) - 0.577
+  }, c(0, 1), tol = 1e-12)$root
+  c(induction = induction, maintenance = maintenance)
+}
+
 # Fixed 28-day cycles, measured in weeks from randomization.
 aml_schedule <- function(induction, consolidation, maintenance) {
   cycles <- c(induction = induction, consolidation = consolidation, maintenance = maintenance)
@@ -187,7 +215,7 @@ design_to_dot <- function(design) {
       n <- schedule$cycles[[phase]]
       paste0(label, "\nDuration: ", end - start, " weeks (",
         n, if (n == 1) " cycle)" else " cycles)",
-        "\nTrial weeks: ", start, "–", end)
+        "\nTrial weeks: ", start + 1, "–", end)
     }
     initial_label <- paste0(arm$name, "\n", design$stages[1], ": ", arm$treatment)
     if (!is.null(design$aml)) {
@@ -1377,6 +1405,7 @@ aml_predict <- function(model, arm, covariates, hsct = 0L) {
   eta <- rep(model$intercept, length(arm))
   for (term in names(model$coefficients)) {
     coefficient <- model$coefficients[[term]]
+    if (all(coefficient == 0)) next
     contribution <- switch(term,
       Arm = coefficient[arm],
       HSCT = coefficient * hsct,
@@ -1483,7 +1512,9 @@ aml_arm_survival <- function(time, truth, design, arm_index) {
   models <- aml$models
   # Integrate branch probabilities exactly for each baseline covariate profile.
   # Use a reproducible Monte Carlo average over profiles when covariates are used.
-  used <- unique(unlist(lapply(models, function(m) names(m$coefficients))))
+  used <- unique(unlist(lapply(models, function(m) {
+    names(m$coefficients)[vapply(m$coefficients, function(beta) any(beta != 0), logical(1))]
+  })))
   definitions <- aml$covariates[intersect(names(aml$covariates), used)]
   n <- if (length(definitions)) 10000L else 1L
   quantiles <- NULL
